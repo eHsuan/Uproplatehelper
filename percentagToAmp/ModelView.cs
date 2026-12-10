@@ -78,8 +78,12 @@ namespace percentagToAmp.ViewModels
         private DateTime lastMouseMoveTime;
         private POINT lastMousePos;
         bool isStopTimer = false;
-        bool isReadyToStart = false; 
-        readonly SemaphoreSlim S6F1Lock = new SemaphoreSlim(1, 1);      //WC 2026/05/11 Add     
+        bool isReadyToStart = false;
+        private readonly object _s6f1TimerLock = new object();
+        private bool _isS6F1TimerExecuting = false;
+        private int _isS6F1Restarting = 0;
+        readonly SemaphoreSlim S6F1Lock = new SemaphoreSlim(1, 1);      //WC 2026/05/11 Add
+        private readonly SemaphoreSlim _statusReportLock = new SemaphoreSlim(1, 1);
 
         static PLCMXController MitsubishiPLC = new PLCMXController();   //WC 2026/05/07 Add PLC    
 
@@ -917,6 +921,7 @@ namespace percentagToAmp.ViewModels
         }
 
         private string _lastReportedStatus = string.Empty;
+        private string _lastNonAlarmStatus = IDLE;
 
         public mainModelView()
         {
@@ -954,10 +959,107 @@ namespace percentagToAmp.ViewModels
             ConnectedTimer.Start();
         }
 
+        /// <summary>
+        /// 同步暫停 S6F1_Timer 並設定 isStopTimer = true，避免 Timer 已停止但旗標未同步導致狀態機死鎖。
+        /// </summary>
+        private void PauseS6F1Timer(string? logReason = null)
+        {
+            bool shouldLog = false;
+            lock (_s6f1TimerLock)
+            {
+                if (_isDisposed)
+                    return;
+
+                if (S6F1_Timer.Enabled || !isStopTimer)
+                {
+                    shouldLog = !string.IsNullOrEmpty(logReason) && S6F1_Timer.Enabled && !isStopTimer;
+                    isStopTimer = true;
+                    S6F1_Timer.Stop();
+                }
+            }
+
+            if (shouldLog && !string.IsNullOrEmpty(logReason))
+            {
+                CyntecLog.GeneralLogger.Debug(logReason);
+            }
+        }
+
+        /// <summary>
+        /// 以執行緒安全方式比對機台狀態，若狀態有變化則主動發送 StatusChangeReport。
+        /// </summary>
+        private async Task PublishStatusChangeIfNeededAsync(string newStatus, string sourceTag)
+        {
+            if (_isDisposed || _mqtt == null || !_mqtt.IsConnected || string.IsNullOrWhiteSpace(newStatus))
+                return;
+
+            bool lockTaken = false;
+            try
+            {
+                await _statusReportLock.WaitAsync();
+                lockTaken = true;
+
+                if (_isDisposed || _mqtt == null || !_mqtt.IsConnected)
+                    return;
+
+                if (!string.Equals(newStatus, ALARM, StringComparison.OrdinalIgnoreCase))
+                {
+                    _lastNonAlarmStatus = newStatus;
+                }
+
+                // 在鎖內再次確認是否有未解除警報，避免 SendS6F1 與 S5F1_Timer 併發時以過期的 RUN/IDLE 覆寫 ALARM
+                string effectiveStatus = (!IsSimulationMode && _S5f1AlarmInfo.Count > 0) ? ALARM : newStatus;
+
+                if (string.Equals(_lastReportedStatus, effectiveStatus, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                string oldStatus = string.IsNullOrEmpty(_lastReportedStatus) ? IDLE : _lastReportedStatus;
+                string oldStatusCode = ConvertToEapStatusCode(oldStatus);
+                string newStatusCode = ConvertToEapStatusCode(effectiveStatus);
+
+                var statusReq = new StatusChangeReportRequest
+                {
+                    TransactionID = Guid.NewGuid().ToString(),
+                    CMD = MqttCommands.StatusChangeReport,
+                    DATE = DateTime.Now.ToString("yyyyMMddHHmmss"),
+                    Machine = Config.EqpNo,
+                    OldStatus = oldStatusCode,
+                    NewStatus = newStatusCode
+                };
+
+                await _mqtt.PublishReportAsync(statusReq);
+                _lastReportedStatus = effectiveStatus;
+                CyntecLog.GeneralLogger.Trace($"{sourceTag} StatusChangeReport Published Old={oldStatus}({oldStatusCode}), New={effectiveStatus}({newStatusCode})");
+            }
+            catch (ObjectDisposedException) when (_isDisposed)
+            {
+                // 應用程式關閉期間忽略已釋放物件例外
+            }
+            finally
+            {
+                if (lockTaken)
+                {
+                    try
+                    {
+                        _statusReportLock.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
+        }
+
         //WC 2026/05/11 抽方法
         private async void S6F1_Timer_Elapsed(object? sender, ElapsedEventArgs e)
         {
-            S6F1_Timer.Stop();
+            lock (_s6f1TimerLock)
+            {
+                if (_isDisposed)
+                    return;
+
+                _isS6F1TimerExecuting = true;
+                S6F1_Timer.Stop();
+            }
 
             try
             {
@@ -965,8 +1067,12 @@ namespace percentagToAmp.ViewModels
             }
             finally
             {
-                if (!isStopTimer)
-                    S6F1_Timer.Start();
+                lock (_s6f1TimerLock)
+                {
+                    _isS6F1TimerExecuting = false;
+                    if (!_isDisposed && !isStopTimer && isReadyToStart && !IsBusy)
+                        S6F1_Timer.Start();
+                }
             }
         }
 
@@ -1008,39 +1114,20 @@ namespace percentagToAmp.ViewModels
                 // [1] = 1021 機台狀態 ("RUN" / "IDLE" / "ALARM")
                 // [2] = PLC D8010 用水量 (Water_Consumption)
                 string rawDataGridJson = vidMsg_Info.Count > 0 ? vidMsg_Info[0] : string.Empty;
-                string machineStatus = vidMsg_Info.Count > 1 ? vidMsg_Info[1] : IDLE;
+                string baseStatus = (vidMsg_Info.Count > 1 && !string.IsNullOrWhiteSpace(vidMsg_Info[1])) ? vidMsg_Info[1] : IDLE;
                 string waterConsumption = vidMsg_Info.Count > 2 ? vidMsg_Info[2] : "0";
 
-                if (_S5f1AlarmInfo.Count > 0 && string.IsNullOrEmpty(machineStatus))
+                // 記錄無警報時的實際機台狀態，供全部警報解除時即時恢復
+                if (!string.Equals(baseStatus, ALARM, StringComparison.OrdinalIgnoreCase))
                 {
-                    machineStatus = ALARM;
+                    Volatile.Write(ref _lastNonAlarmStatus, baseStatus);
                 }
-                else if (string.IsNullOrEmpty(machineStatus))
-                {
-                    machineStatus = IDLE;
-                }
+
+                // 與 HandleStatusReqAsync 一致：只要存在未解除警報，機台狀態優先判定為 ALARM
+                string machineStatus = _S5f1AlarmInfo.Count > 0 ? ALARM : baseStatus;
 
                 // 若機台狀態有變化，主動發送 StatusChangeReport
-                if (!string.Equals(_lastReportedStatus, machineStatus, StringComparison.OrdinalIgnoreCase))
-                {
-                    string oldStatus = string.IsNullOrEmpty(_lastReportedStatus) ? IDLE : _lastReportedStatus;
-                    _lastReportedStatus = machineStatus;
-
-                    string oldStatusCode = ConvertToEapStatusCode(oldStatus);
-                    string newStatusCode = ConvertToEapStatusCode(machineStatus);
-
-                    var statusReq = new StatusChangeReportRequest
-                    {
-                        TransactionID = Guid.NewGuid().ToString(),
-                        CMD = MqttCommands.StatusChangeReport,
-                        DATE = DateTime.Now.ToString("yyyyMMddHHmmss"),
-                        Machine = Config.EqpNo,
-                        OldStatus = oldStatusCode,
-                        NewStatus = newStatusCode
-                    };
-                    await _mqtt.PublishReportAsync(statusReq);
-                    CyntecLog.GeneralLogger.Trace($"[TraceData] StatusChangeReport Published Old={oldStatus}({oldStatusCode}), New={machineStatus}({newStatusCode})");
-                }
+                await PublishStatusChangeIfNeededAsync(machineStatus, "[TraceData]");
 
                 var processDataList = BuildProcessDataParameters(rawDataGridJson, waterConsumption);
 
@@ -1176,6 +1263,8 @@ namespace percentagToAmp.ViewModels
         private async void S6F1_CheckTimer_Elapsed(object? sender, ElapsedEventArgs e)
         {
             const int MAX_WAIT_SEC = 30;
+            if (_isDisposed)
+                return;
 
             try
             {
@@ -1188,27 +1277,53 @@ namespace percentagToAmp.ViewModels
                     lastMouseMoveTime = DateTime.Now;
                     lastMousePos = currentPos;
 
-                    if (S6F1_Timer.Enabled && !isStopTimer)
-                    {
-                        isStopTimer = true;
-                        S6F1_Timer.Stop();
-                        CyntecLog.GeneralLogger.Debug("S6F1_Timer 停止 (因為滑鼠移動)");
-                    }
+                    PauseS6F1Timer("S6F1_Timer 停止 (因為滑鼠移動)");
                 }
                 else
                 {
                     // 滑鼠沒動
-                    if (isReadyToStart && (DateTime.Now - lastMouseMoveTime).TotalSeconds >= MAX_WAIT_SEC)
+                    if (isReadyToStart && !IsBusy && (DateTime.Now - lastMouseMoveTime).TotalSeconds >= MAX_WAIT_SEC)
                     {
-                        if (!S6F1_Timer.Enabled && isStopTimer)
+                        bool needRestart;
+                        lock (_s6f1TimerLock)
                         {
-                            isStopTimer = false;
+                            needRestart = !_isDisposed && !S6F1_Timer.Enabled && !_isS6F1TimerExecuting;
+                        }
 
-                            //WC 2026/05/11 立即送一次
-                            await SendS6F1();
+                        if (needRestart && Interlocked.CompareExchange(ref _isS6F1Restarting, 1, 0) == 0)
+                        {
+                            try
+                            {
+                                lock (_s6f1TimerLock)
+                                {
+                                    if (_isDisposed || !isReadyToStart || IsBusy || S6F1_Timer.Enabled || _isS6F1TimerExecuting)
+                                        return;
 
-                            S6F1_Timer.Start();
-                            CyntecLog.GeneralLogger.Debug($"S6F1_Timer 啟動 (滑鼠靜止 {MAX_WAIT_SEC} 秒)");
+                                    isStopTimer = false;
+                                }
+
+                                //WC 2026/05/11 立即送一次
+                                await SendS6F1();
+
+                                bool started = false;
+                                lock (_s6f1TimerLock)
+                                {
+                                    if (!_isDisposed && !isStopTimer && isReadyToStart && !IsBusy && !_isS6F1TimerExecuting)
+                                    {
+                                        S6F1_Timer.Start();
+                                        started = true;
+                                    }
+                                }
+
+                                if (started)
+                                {
+                                    CyntecLog.GeneralLogger.Debug($"S6F1_Timer 啟動 (滑鼠靜止 {MAX_WAIT_SEC} 秒)");
+                                }
+                            }
+                            finally
+                            {
+                                Interlocked.Exchange(ref _isS6F1Restarting, 0);
+                            }
                         }
                     }
                 }
@@ -1272,9 +1387,9 @@ namespace percentagToAmp.ViewModels
 
         private bool _AlarmFlag = false;
         private static ObservableDictionary<string, string> _S5f1AlarmInfo = new();
-        private void S5F1_Timer_Elapsed(object? sender, ElapsedEventArgs e)
+        private async void S5F1_Timer_Elapsed(object? sender, ElapsedEventArgs e)
         {
-            if (IsSimulationMode) return; // 模擬模式下不爬警報畫面
+            if (_isDisposed || IsSimulationMode) return; // 模擬模式下不爬警報畫面
             if (_mqtt == null || !_mqtt.IsConnected) return; //沒連上HOST就不做
 
             S5F1_Timer.Stop();
@@ -1291,6 +1406,18 @@ namespace percentagToAmp.ViewModels
                     {
                         CyntecLog.GeneralLogger.Error($"S5F1 SyncResult.Error: {r.message}, Result: {Result.ToString()}");
                     }
+                    else if (r.result != SyncResult.Skipped)
+                    {
+                        if (_S5f1AlarmInfo.Count > 0)
+                        {
+                            await PublishStatusChangeIfNeededAsync(ALARM, "[Alarm]");
+                        }
+                        else if (string.Equals(_lastReportedStatus, ALARM, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string restoreStatus = Volatile.Read(ref _lastNonAlarmStatus);
+                            await PublishStatusChangeIfNeededAsync(string.IsNullOrEmpty(restoreStatus) ? IDLE : restoreStatus, "[Alarm]");
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -1299,7 +1426,10 @@ namespace percentagToAmp.ViewModels
             }
             finally
             {
-                S5F1_Timer.Start();
+                if (!_isDisposed)
+                {
+                    S5F1_Timer.Start();
+                }
             }
         }
 
@@ -1521,7 +1651,7 @@ namespace percentagToAmp.ViewModels
                     if (!IsSimulationMode)
                     {
                         isReadyToStart = false;
-                        S6F1_Timer.Stop();
+                        PauseS6F1Timer();
                         ShowOverlay();
 
                         CyntecLog.GeneralLogger.Trace("S6F11 Send 1");
@@ -2058,7 +2188,7 @@ namespace percentagToAmp.ViewModels
         private bool LoadRecipe(string recipe)
         {
             isReadyToStart = false; //WC 2026/06/23 Add 防呆，以防還在運行中，觸發S6F1
-            S6F1_Timer.Stop();
+            PauseS6F1Timer();
             bool 成功設定 = false;
             var 資料編號 = recipe;
             var 批號 = workOrderNo; // 直接抓 UI 上的，後續流程 MoveIn >> PP Select >> LoadRecipe >> MoveIn OK
@@ -3840,12 +3970,17 @@ namespace percentagToAmp.ViewModels
 
         public void Dispose()
         {
-            _isDisposed = true;
             Debug.WriteLine("XXX");
+            lock (_s6f1TimerLock)
+            {
+                _isDisposed = true;
+                S6F1_CheckTimer?.Stop();
+                S6F1_CheckTimer?.Dispose();
+                S6F1_Timer?.Stop();
+                S6F1_Timer?.Dispose();
+            }
             S5F1_Timer?.Stop();
             S5F1_Timer?.Dispose();
-            S6F1_Timer?.Stop();
-            S6F1_Timer?.Dispose();
             if (_simProcessDataTimer != null)
             {
                 _simProcessDataTimer.Elapsed -= SimProcessDataTimer_Elapsed;

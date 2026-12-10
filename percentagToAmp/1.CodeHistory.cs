@@ -29,4 +29,5 @@ namespace HkCamer
     //2026/11/25    WC          2.0.1               1.MQTT ProcessDataReport 改為拆解 DataGridView JSON 成 29 個中文製程參數加上用水量(共30項)上報給新版 EAP
     //2026/11/26    WC          2.0.2               1.新增 EAP 模擬測試分頁(由 config.json EnableSimulation 控制防誤觸)與 ProcessDataReport 附加 RAWDATA 供新版 EAP 轉發 T1 看板
     //2026/11/27    WC          2.0.3               1.發送機台狀態給 EAP (StatusChangeReport / ReplyStatusReq) 改為轉換成 status_light_map 燈號狀態碼 (RUN->0, ALARM->1, IDLE->3, DOWN->10)
+    //2026/12/10    WC          2.0.4               1.修復 S6F1_Timer 與 isStopTimer 狀態機死鎖並補齊併發與關機保護；修正 Alarm 發生與解除即時觸發 StatusChangeReport
 }
