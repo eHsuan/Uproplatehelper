@@ -33,12 +33,30 @@ namespace percentagToAmp
         const int SRCCOPY = 0x00CC0020;
         const int CAPTUREBLT = 0x40000000;
 
+        private static readonly object _screenshotCleanupLock = new object();
+        private static string _lastScreenshotCleanupDate = string.Empty;
+
         public static void CaptureAllScreens(string prefix, int order)
         {
             var datetimestr = DateTime.Now.ToString("yyyyMMdd");
             string path = Path.Combine($"screenshot", $"{datetimestr}", $"{prefix}-{order:D2}-{DateTime.Now.ToString("yyyyMMddHHmmssffff")}.jpg");
             CaptureAllScreens(path);
-            DeleteOldFolders("screenshot", 30); //WC 2025/11/03 刪除根資料夾內大於30天的資料夾
+
+            // 每日最多於背景非同步清理一次超過 30 天的截圖資料夾，避免同步刪檔 I/O 阻塞 PP_SELECT
+            bool shouldCleanup = false;
+            lock (_screenshotCleanupLock)
+            {
+                if (!string.Equals(_lastScreenshotCleanupDate, datetimestr, StringComparison.Ordinal))
+                {
+                    _lastScreenshotCleanupDate = datetimestr;
+                    shouldCleanup = true;
+                }
+            }
+
+            if (shouldCleanup)
+            {
+                _ = Task.Run(() => DeleteOldFolders("screenshot", 30)); //WC 2025/11/03 刪除根資料夾內大於30天的資料夾
+            }
         }
 
         public static void CaptureAllScreens(string path)

@@ -28,6 +28,9 @@ namespace percentagToAmp
         // 是否啟用 EAP 模擬測試分頁 (預設關閉以防現場誤觸)
         public static bool EnableSimulation { get; private set; } = false;
 
+        // 警報過濾清單 (屬於 Warning 的代碼不上報 AlarmReport 且不切換為 ALARM 狀態)
+        public static HashSet<string> WarningList { get; private set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         public static Dictionary<VID, List<string>> Svid_Info { get; private set; } = new Dictionary<VID, List<string>>();
 
         public static void LoadConfig(string configPath)
@@ -64,6 +67,17 @@ namespace percentagToAmp
 
             // 模擬測試分頁顯示開關
             EnableSimulation = config.EnableSimulation;
+
+            // 載入 Warning 過濾清單
+            WarningList.Clear();
+            if (config.WarningList != null)
+            {
+                foreach (var code in config.WarningList)
+                {
+                    if (!string.IsNullOrWhiteSpace(code))
+                        WarningList.Add(code.Trim());
+                }
+            }
 
             Svid_Info.Clear();
             if (config.SvidMappings != null)
@@ -108,6 +122,7 @@ namespace percentagToAmp
         public bool EnableSimulation { get; set; } = false;
         public ConnectionConfig Connection { get; set; }
         public PlcConnectionConfig PlcConnection { get; set; }
+        public List<string> WarningList { get; set; } = new List<string>();
         public List<SvidMapping> SvidMappings { get; set; }
     }
 }

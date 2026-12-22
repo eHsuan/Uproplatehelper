@@ -30,4 +30,5 @@ namespace HkCamer
     //2026/11/26    WC          2.0.2               1.新增 EAP 模擬測試分頁(由 config.json EnableSimulation 控制防誤觸)與 ProcessDataReport 附加 RAWDATA 供新版 EAP 轉發 T1 看板
     //2026/11/27    WC          2.0.3               1.發送機台狀態給 EAP (StatusChangeReport / ReplyStatusReq) 改為轉換成 status_light_map 燈號狀態碼 (RUN->0, ALARM->1, IDLE->3, DOWN->10)
     //2026/12/10    WC          2.0.4               1.修復 S6F1_Timer 與 isStopTimer 狀態機死鎖並補齊併發與關機保護；修正 Alarm 發生與解除即時觸發 StatusChangeReport
+    //2026/12/22    WC          2.0.5               1.新增警報 WarningList 與 # 代碼過濾並外移至 config.json；強化 PP_SELECT 防阻塞回覆、TransactionID 去重、遮罩恢復與每日背景清理截圖
 }

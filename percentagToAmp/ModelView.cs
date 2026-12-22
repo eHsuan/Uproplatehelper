@@ -84,6 +84,9 @@ namespace percentagToAmp.ViewModels
         private int _isS6F1Restarting = 0;
         readonly SemaphoreSlim S6F1Lock = new SemaphoreSlim(1, 1);      //WC 2026/05/11 Add
         private readonly SemaphoreSlim _statusReportLock = new SemaphoreSlim(1, 1);
+        private readonly SemaphoreSlim _ppSelectLock = new SemaphoreSlim(1, 1);
+        private readonly ConcurrentDictionary<string, DateTime> _processedPPSelectTxIds = new(StringComparer.Ordinal);
+        private static readonly TimeSpan PPSelectDedupWindow = TimeSpan.FromMinutes(5);
 
         static PLCMXController MitsubishiPLC = new PLCMXController();   //WC 2026/05/07 Add PLC    
 
@@ -882,7 +885,10 @@ namespace percentagToAmp.ViewModels
             Application.Current.Dispatcher.Invoke(() =>
             {
                 _overlay ??= new OverlayWindow { Topmost = true, ShowActivated = false };
-                _overlay.Show();
+                if (!_overlay.IsVisible)
+                {
+                    _overlay.Show();
+                }
                 _overlay.Activate();
             });
         }
@@ -2090,8 +2096,26 @@ namespace percentagToAmp.ViewModels
 
         private async Task HandlePPSelectCommandAsync(MqttCommandEventArgs e)
         {
+            // 清除過期的去重紀錄並攔截短時間內重複下發的相同 TransactionID
+            DateTime now = DateTime.UtcNow;
+            foreach (var kv in _processedPPSelectTxIds)
+            {
+                if (now - kv.Value > PPSelectDedupWindow)
+                {
+                    _processedPPSelectTxIds.TryRemove(kv.Key, out _);
+                }
+            }
+
+            if (!_processedPPSelectTxIds.TryAdd(e.TransactionID, now))
+            {
+                CyntecLog.GeneralLogger.Warn($"[MQTT] Duplicate PPSelect ignored. TransactionID={e.TransactionID}, RecipeID={e.RecipeID}");
+                AddLog($"[配方載入] 略過重複的 PPSelect 指令 (TransactionID={e.TransactionID})", Brushes.DarkOrange);
+                return;
+            }
+
             string result = "FAIL";
             string message = string.Empty;
+            bool shouldNotifyLoadFailed = false;
 
             try
             {
@@ -2122,8 +2146,38 @@ namespace percentagToAmp.ViewModels
                         }
                         else
                         {
-                            success = LoadRecipe(e.RecipeID);
+                            // 移出 MQTT 接收執行緒執行並加上互斥鎖，避免阻塞其他 MQTT 回覆或併發操作機台畫面
+                            bool lockTaken = false;
+                            try
+                            {
+                                await _ppSelectLock.WaitAsync(_cts.Token);
+                                lockTaken = true;
+                                success = await Task.Run(() => LoadRecipe(e.RecipeID), _cts.Token);
+                            }
+                            finally
+                            {
+                                if (lockTaken)
+                                {
+                                    try
+                                    {
+                                        _ppSelectLock.Release();
+                                    }
+                                    catch (ObjectDisposedException)
+                                    {
+                                        // 釋放過程中鎖已 Dispose 則忽略
+                                    }
+                                }
+                            }
                         }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        message = $"Recipe [{e.RecipeID}] load canceled.";
+                        CyntecLog.GeneralLogger.Warn($"[MQTT] PPSelect Canceled TransactionID={e.TransactionID}, RecipeID={e.RecipeID}");
+                    }
+                    catch (ObjectDisposedException) when (_isDisposed)
+                    {
+                        return;
                     }
                     catch (Exception ex)
                     {
@@ -2147,6 +2201,7 @@ namespace percentagToAmp.ViewModels
                             message = $"Recipe [{e.RecipeID}] load failed.";
                         }
 
+                        shouldNotifyLoadFailed = !IsSimulationMode;
                         CyntecLog.GeneralLogger.Error($"[MQTT] PPSelect Failed TransactionID={e.TransactionID}, RecipeID={e.RecipeID}, Message={message}");
                         CyntecLog.GeneralLogger.Trace($"載入 Recipe 失敗. Recipe No:{e.RecipeID}");
                         AddLog($"[配方載入] 載入 Recipe 失敗. Recipe No: {e.RecipeID}, 原因: {message}", Brushes.Red);
@@ -2161,6 +2216,12 @@ namespace percentagToAmp.ViewModels
                 // ============================================
 
                 await _mqtt.PublishRemoteCommandReplyAsync(e.TransactionID, e.RemoteCMDType, result, message, e.Machine);
+
+                // 先回覆 EAP 再以非阻塞視窗提示人員，避免人為點擊等待時間計入 EAP 30 秒逾時
+                if (shouldNotifyLoadFailed)
+                {
+                    ShowMessageBoxWindow("設定失敗，請人員查明原因. Configuration failed. การตั้งค่าล้มเหลว. Error!");
+                }
 
                 // ============================================
                 // 注意
@@ -2215,7 +2276,7 @@ namespace percentagToAmp.ViewModels
 
             try
             {
-                //ShowOverlay();
+                ShowOverlay();
                 CyntecLog.GeneralLogger.Trace("LoadRecipe recived 1");
                 {
                     CloseIfExists("數據加載");
@@ -2340,7 +2401,6 @@ namespace percentagToAmp.ViewModels
                 {
                     //WC 2025/11/03 Add
                     CyntecLog.GeneralLogger.Debug($"資料編號: {資料編號}, 批號: {批號}, 組合批號: {newLot}, 片數: {片數}, 設定失敗: {成功設定}");
-                    MessageBox.Show("設定失敗，請人員查明原因. Configuration failed. การตั้งค่าล้มเหลว. Error!"); //設定失敗
                 }
              
                 isReadyToStart = true;   //WC 2026/06/23 Add 防呆，以防還在運行中，觸發S6F1
@@ -3989,6 +4049,7 @@ namespace percentagToAmp.ViewModels
                 _simProcessDataTimer = null;
             }
             _simReportLock?.Dispose();
+            _ppSelectLock?.Dispose();
         }
         public class AutoCIMResponse
         {
@@ -4083,6 +4144,10 @@ namespace percentagToAmp.ViewModels
                 string msg = row.Value<string>("Col2")?.Trim();
 
                 if (string.IsNullOrEmpty(id)) continue;
+
+                // 過濾包含 '#' 的警報代碼以及設定於 config WarningList 中的警告代碼，不上報亦不切換為 ALARM 狀態
+                if (id.Contains('#') || Config.WarningList.Contains(id)) continue;
+
                 newIds.Add(id);
 
                 // AddOrUpdate：值相同不通知、不同才觸發 Update
