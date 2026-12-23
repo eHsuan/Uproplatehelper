@@ -2075,10 +2075,10 @@ namespace percentagToAmp.ViewModels
 
                         await _mqtt.PublishRemoteCommandReplyAsync(
                             e.TransactionID,
-                            e.Machine,
                             e.RemoteCMDType,
                             "FAIL",
-                            $"Unknown RemoteCMDType [{e.RemoteCMDType}]");
+                            $"Unknown RemoteCMDType [{e.RemoteCMDType}]",
+                            e.Machine);
 
                         break;
                 }
@@ -4050,6 +4050,7 @@ namespace percentagToAmp.ViewModels
             }
             _simReportLock?.Dispose();
             _ppSelectLock?.Dispose();
+            _mqtt?.Dispose();
         }
         public class AutoCIMResponse
         {

@@ -6,9 +6,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
-    <Version>2.0.5</Version>
-    <AssemblyVersion>2.0.5</AssemblyVersion>
-    <FileVersion>2.0.5</FileVersion>
+    <Version>2.0.6</Version>
+    <AssemblyVersion>2.0.6</AssemblyVersion>
+    <FileVersion>2.0.6</FileVersion>
     <Platforms>AnyCPU;x86;x64</Platforms>
 
     <!-- Icon 與 Manifest -->
@@ -41,7 +41,6 @@
     <PackageReference Include="McProtocol" Version="1.2.5" />
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="9.0.8" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="9.0.8" />
-    <PackageReference Include="MQTTnet" Version="4.3.0.858" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <PackageReference Include="NLog" Version="6.0.3" />
     <PackageReference Include="Secs4Net" Version="2.4.4" />
@@ -51,9 +50,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Reference Include="CyntecMqttClient.NET8">
-      <HintPath>..\Dll\CyntecMqttClient.NET8.dll</HintPath>
-    </Reference>
+    <ProjectReference Include="..\Dll\CyntecMqttLib\CyntecMqttLib.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="Protocol.Drivers.Mitsubishi">
       <HintPath>..\Dll\Protocol.Drivers.Mitsubishi\Protocol.Drivers.Mitsubishi.dll</HintPath>
       <Private>true</Private>
